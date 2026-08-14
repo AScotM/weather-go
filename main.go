@@ -27,6 +27,7 @@ const (
 	defaultRetryAttempts  = 2
 	defaultGeocodeTimeout = 10 * time.Second
 	defaultCacheDir       = ".weather_cache"
+	defaultCleanupTimeout = 5 * time.Second
 )
 
 type WeatherData struct {
@@ -74,6 +75,7 @@ type FreeWeatherAPI struct {
 	cacheMu       sync.Mutex
 	metrics       *Metrics
 	logger        *log.Logger
+	cleanupCancel context.CancelFunc
 }
 
 type Metrics struct {
@@ -86,11 +88,11 @@ type Metrics struct {
 }
 
 type MetricsSummary struct {
-	Uptime       string
-	Requests     map[string]int
-	Errors       map[string]int
-	CacheHits    map[string]int
-	CacheMisses  map[string]int
+	Uptime        string
+	Requests      map[string]int
+	Errors        map[string]int
+	CacheHits     map[string]int
+	CacheMisses   map[string]int
 	TotalRequests int
 	TotalErrors   int
 }
@@ -111,13 +113,13 @@ type WttrInProvider struct {
 
 type OpenMeteoResponse struct {
 	Current struct {
-		Temperature2M      float64 `json:"temperature_2m"`
-		RelativeHumidity2M float64 `json:"relative_humidity_2m"`
+		Temperature2M       float64 `json:"temperature_2m"`
+		RelativeHumidity2M  float64 `json:"relative_humidity_2m"`
 		ApparentTemperature float64 `json:"apparent_temperature"`
-		WeatherCode        int     `json:"weather_code"`
-		PressureMSL        float64 `json:"pressure_msl"`
-		WindSpeed10M       float64 `json:"wind_speed_10m"`
-		WindDirection10M   float64 `json:"wind_direction_10m"`
+		WeatherCode         int     `json:"weather_code"`
+		PressureMSL         float64 `json:"pressure_msl"`
+		WindSpeed10M        float64 `json:"wind_speed_10m"`
+		WindDirection10M    float64 `json:"wind_direction_10m"`
 	} `json:"current"`
 }
 
@@ -306,12 +308,12 @@ func (p *OpenMeteoProvider) GetWeather(ctx context.Context) (*WeatherData, error
 		City:          p.api.City,
 	}
 
-	if p.api.validateWeatherData(*weatherData) {
-		return weatherData, nil
+	if !p.api.validateWeatherData(*weatherData) {
+		p.api.metrics.IncrementErrors(p.Name())
+		return nil, fmt.Errorf("invalid weather data from Open-Meteo")
 	}
 
-	p.api.metrics.IncrementErrors(p.Name())
-	return nil, fmt.Errorf("invalid weather data from Open-Meteo")
+	return weatherData, nil
 }
 
 func NewWeatherAPIProvider(api *FreeWeatherAPI) *WeatherAPIProvider {
@@ -366,12 +368,12 @@ func (p *WeatherAPIProvider) GetWeather(ctx context.Context) (*WeatherData, erro
 		City:          p.api.City,
 	}
 
-	if p.api.validateWeatherData(*weatherData) {
-		return weatherData, nil
+	if !p.api.validateWeatherData(*weatherData) {
+		p.api.metrics.IncrementErrors(p.Name())
+		return nil, fmt.Errorf("invalid weather data from WeatherAPI")
 	}
 
-	p.api.metrics.IncrementErrors(p.Name())
-	return nil, fmt.Errorf("invalid weather data from WeatherAPI")
+	return weatherData, nil
 }
 
 func NewWttrInProvider(api *FreeWeatherAPI) *WttrInProvider {
@@ -434,12 +436,12 @@ func (p *WttrInProvider) GetWeather(ctx context.Context) (*WeatherData, error) {
 		City:          p.api.City,
 	}
 
-	if p.api.validateWeatherData(*weatherData) {
-		return weatherData, nil
+	if !p.api.validateWeatherData(*weatherData) {
+		p.api.metrics.IncrementErrors(p.Name())
+		return nil, fmt.Errorf("invalid weather data from wttr.in")
 	}
 
-	p.api.metrics.IncrementErrors(p.Name())
-	return nil, fmt.Errorf("invalid weather data from wttr.in")
+	return weatherData, nil
 }
 
 func NewFreeWeatherAPI(city string, lat, lon float64, enableCache bool, logger *log.Logger) *FreeWeatherAPI {
@@ -459,6 +461,8 @@ func NewFreeWeatherAPI(city string, lat, lon float64, enableCache bool, logger *
 		}
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+
 	api := &FreeWeatherAPI{
 		City:          city,
 		Latitude:      lat,
@@ -476,8 +480,9 @@ func NewFreeWeatherAPI(city string, lat, lon float64, enableCache bool, logger *
 			RequestDelay:  defaultRequestDelay,
 			MaxCacheSize:  defaultMaxCacheSize,
 		},
-		metrics: NewMetrics(),
-		logger:  logger,
+		metrics:       NewMetrics(),
+		logger:        logger,
+		cleanupCancel: cancel,
 	}
 
 	api.AddProvider(NewOpenMeteoProvider(api, "auto"))
@@ -486,7 +491,29 @@ func NewFreeWeatherAPI(city string, lat, lon float64, enableCache bool, logger *
 	}
 	api.AddProvider(NewWttrInProvider(api))
 
+	if enableCache {
+		go api.startCacheCleanup(ctx)
+	}
+
 	return api
+}
+
+func (w *FreeWeatherAPI) startCacheCleanup(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
+			if err := w.CleanOldCache(cleanupCtx); err != nil {
+				w.logger.Printf("Error cleaning cache: %v", err)
+			}
+			cancel()
+		}
+	}
 }
 
 func (w *FreeWeatherAPI) AddProvider(p WeatherProvider) {
@@ -502,7 +529,7 @@ func sortedParamKeys(params map[string]string) []string {
 	return keys
 }
 
-func (w *FreeWeatherAPI) getCacheKey(requestURL string, params map[string]string) string {
+func (w *FreeWeatherAPI) getCacheKey(requestURL string, params map[string]string, provider string) string {
 	u, err := url.Parse(requestURL)
 	if err != nil {
 		u = &url.URL{Host: "unknown", Path: requestURL}
@@ -515,6 +542,8 @@ func (w *FreeWeatherAPI) getCacheKey(requestURL string, params map[string]string
 	builder.WriteString(u.Host)
 	builder.WriteString("|")
 	builder.WriteString(u.Path)
+	builder.WriteString("|")
+	builder.WriteString(provider)
 
 	for _, k := range sortedParamKeys(params) {
 		lowerKey := strings.ToLower(k)
@@ -533,15 +562,20 @@ func (w *FreeWeatherAPI) getCacheKey(requestURL string, params map[string]string
 
 func (w *FreeWeatherAPI) updateCacheSizeLocked() {
 	var total int64
-	_ = filepath.Walk(w.CacheDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil {
-			return nil
+	files, err := filepath.Glob(filepath.Join(w.CacheDir, "*.json"))
+	if err != nil {
+		return
+	}
+
+	for _, file := range files {
+		info, err := os.Stat(file)
+		if err != nil {
+			continue
 		}
 		if !info.IsDir() {
 			total += info.Size()
 		}
-		return nil
-	})
+	}
 	w.cacheSize = total
 }
 
@@ -596,7 +630,7 @@ func (w *FreeWeatherAPI) enforceCacheLimitLocked() error {
 	return nil
 }
 
-func (w *FreeWeatherAPI) cacheResponse(requestURL string, params map[string]string, data []byte) error {
+func (w *FreeWeatherAPI) cacheResponse(requestURL string, params map[string]string, provider string, data []byte) error {
 	if !w.EnableCache {
 		return nil
 	}
@@ -604,7 +638,7 @@ func (w *FreeWeatherAPI) cacheResponse(requestURL string, params map[string]stri
 	w.cacheMu.Lock()
 	defer w.cacheMu.Unlock()
 
-	cacheKey := w.getCacheKey(requestURL, params)
+	cacheKey := w.getCacheKey(requestURL, params, provider)
 	cacheFile := filepath.Join(w.CacheDir, cacheKey)
 	tempFile := cacheFile + ".tmp"
 
@@ -636,7 +670,7 @@ func (w *FreeWeatherAPI) loadCachedResponse(ctx context.Context, requestURL stri
 	default:
 	}
 
-	cacheKey := w.getCacheKey(requestURL, params)
+	cacheKey := w.getCacheKey(requestURL, params, provider)
 	cacheFile := filepath.Join(w.CacheDir, cacheKey)
 
 	info, err := os.Stat(cacheFile)
@@ -672,18 +706,21 @@ func (w *FreeWeatherAPI) CleanOldCache(ctx context.Context) error {
 
 	var filesRemoved int
 
-	err := filepath.Walk(w.CacheDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil {
-			return nil
-		}
-		if info.IsDir() {
-			return nil
-		}
+	files, err := filepath.Glob(filepath.Join(w.CacheDir, "*.json"))
+	if err != nil {
+		return err
+	}
 
+	for _, path := range files {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
+		}
+
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
 		}
 
 		if time.Since(info.ModTime()) > w.Config.CacheTTL {
@@ -691,8 +728,7 @@ func (w *FreeWeatherAPI) CleanOldCache(ctx context.Context) error {
 				filesRemoved++
 			}
 		}
-		return nil
-	})
+	}
 
 	w.updateCacheSizeLocked()
 
@@ -700,10 +736,16 @@ func (w *FreeWeatherAPI) CleanOldCache(ctx context.Context) error {
 		w.logger.Printf("Cleaned up %d expired cache files", filesRemoved)
 	}
 
-	return err
+	return nil
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+
 	if d <= 0 {
 		return nil
 	}
@@ -762,18 +804,7 @@ func (w *FreeWeatherAPI) makeRequest(ctx context.Context, requestURL string, par
 		}
 
 		data, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
-			if attempt == w.Config.RetryAttempts {
-				break
-			}
-			if sleepErr := sleepWithContext(ctx, time.Duration(attempt+1)*time.Second); sleepErr != nil {
-				return nil, sleepErr
-			}
-			continue
-		}
+		closeErr := resp.Body.Close()
 
 		if readErr != nil {
 			lastErr = fmt.Errorf("failed to read response: %w", readErr)
@@ -786,8 +817,30 @@ func (w *FreeWeatherAPI) makeRequest(ctx context.Context, requestURL string, par
 			continue
 		}
 
+		if closeErr != nil {
+			lastErr = fmt.Errorf("failed to close response body: %w", closeErr)
+			if attempt == w.Config.RetryAttempts {
+				break
+			}
+			if sleepErr := sleepWithContext(ctx, time.Duration(attempt+1)*time.Second); sleepErr != nil {
+				return nil, sleepErr
+			}
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			if attempt == w.Config.RetryAttempts {
+				break
+			}
+			if sleepErr := sleepWithContext(ctx, time.Duration(attempt+1)*time.Second); sleepErr != nil {
+				return nil, sleepErr
+			}
+			continue
+		}
+
 		if w.EnableCache {
-			if err := w.cacheResponse(requestURL, params, data); err != nil {
+			if err := w.cacheResponse(requestURL, params, provider, data); err != nil {
 				w.logger.Printf("Error caching response for %s: %v", provider, err)
 			}
 		}
@@ -860,20 +913,18 @@ func (w *FreeWeatherAPI) GetAllWeatherData() map[string]*WeatherData {
 	}
 
 	wg.Wait()
-
-	if w.EnableCache {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanupCancel()
-		if err := w.CleanOldCache(cleanupCtx); err != nil {
-			w.logger.Printf("Error cleaning cache: %v", err)
-		}
-	}
-
 	return results
 }
 
 func (w *FreeWeatherAPI) GetMetrics() MetricsSummary {
 	return w.metrics.GetSummary()
+}
+
+func (w *FreeWeatherAPI) Close() error {
+	if w.cleanupCancel != nil {
+		w.cleanupCancel()
+	}
+	return nil
 }
 
 func getCoordinatesFromCity(ctx context.Context, city string) (*Coordinates, error) {
@@ -982,9 +1033,9 @@ func displayWeatherData(results map[string]*WeatherData, city string) {
 		fmt.Println("No weather data could be retrieved")
 		fmt.Println()
 		fmt.Println("Possible issues:")
-		fmt.Println("  • Check internet connection")
-		fmt.Println("  • Verify city name")
-		fmt.Println("  • APIs might be temporarily unavailable")
+		fmt.Println("  Check internet connection")
+		fmt.Println("  Verify city name")
+		fmt.Println("  APIs might be temporarily unavailable")
 		fmt.Println()
 		return
 	}
@@ -1133,6 +1184,8 @@ func displayMetrics(api *FreeWeatherAPI) {
 		if total > 0 {
 			hitRate := float64(hits) / float64(total) * 100
 			fmt.Printf("  %s: %d hits, %d misses (%.1f%% hit rate)\n", provider, hits, misses, hitRate)
+		} else {
+			fmt.Printf("  %s: no cache activity\n", provider)
 		}
 	}
 	fmt.Println()
@@ -1189,6 +1242,8 @@ func fetchWeatherInteractive() {
 	fmt.Println("\nFetching weather data...")
 	logger := log.New(os.Stdout, "WEATHER: ", log.LstdFlags)
 	api := NewFreeWeatherAPI(coords.City, coords.Latitude, coords.Longitude, enableCache, logger)
+	defer api.Close()
+
 	results := api.GetAllWeatherData()
 
 	printHeader()
@@ -1231,6 +1286,8 @@ func fetchWeatherWithCoordinates() {
 	fmt.Println("\nFetching weather data...")
 	logger := log.New(os.Stdout, "WEATHER: ", log.LstdFlags)
 	api := NewFreeWeatherAPI(city, lat, lon, enableCache, logger)
+	defer api.Close()
+
 	results := api.GetAllWeatherData()
 
 	printHeader()
@@ -1271,6 +1328,8 @@ func viewRawData() {
 	fmt.Println("Fetching weather data...")
 	logger := log.New(os.Stdout, "WEATHER: ", log.LstdFlags)
 	api := NewFreeWeatherAPI(coords.City, coords.Latitude, coords.Longitude, false, logger)
+	defer api.Close()
+
 	results := api.GetAllWeatherData()
 
 	printHeader()
@@ -1311,6 +1370,8 @@ func viewMetrics() {
 	fmt.Println("Fetching weather data to generate metrics...")
 	logger := log.New(os.Stdout, "WEATHER: ", log.LstdFlags)
 	api := NewFreeWeatherAPI(coords.City, coords.Latitude, coords.Longitude, true, logger)
+	defer api.Close()
+
 	_ = api.GetAllWeatherData()
 
 	printHeader()
